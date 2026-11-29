@@ -1,0 +1,30 @@
+# NowcastNet + NWP-HTFM Perturbation adapter configuration.
+#
+# Constructor kwargs below are the real keyword arguments of
+# models/nowcastnet_htfm/model.py :: NowcastNetHTFMModel.__init__.
+
+model:
+  in_radar_c: 10
+  in_nwp_c: 27
+  in_len: 11
+  out_len: 10
+  # Backbone hyperparameters (identical to configs/models/nowcastnet.yaml)
+  ngf: 32
+  evo_base_c: 32
+  evo_scale: 1.0
+  warp_mode: "bilinear"
+  # NWP-HTFM perturbation projector hyperparameters
+  noise_channels: 32
+  lead_channels: 32
+  clock_type: "alpha_stable"
+  clock_steps: 32
+  clock_alpha: 1.7
+  logsig_order: 2
+  clock_emb_dim: 128
+  lead_0_zero: true
+  eval_deterministic: true
+
+paper: "NowcastNet (Zhang et al., Nature 2023) + Heavy-Tailed Flow Matching Random-Clock Perturbation & Dual-Lead NWP Forcing"
+repo: null
+license: "MIT"
+notes: "Strictly controlled variant of official NowcastNet replacing Noise_Projector with NWPHTFMPerturbationProjector (alpha-stable random clock + truncated log-signature FiLM + spatial zero-mean dual-lead NWP forcing). Supports --no-nwp bit-exact zero-offset ablation."

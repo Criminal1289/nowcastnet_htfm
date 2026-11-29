@@ -1,0 +1,21 @@
+# Official NowcastNet + conventional NWP baseline configuration (aligned to same 10 core NWP vars as HTFM).
+#
+# Constructor kwargs below are the real keyword arguments of
+# models/nowcastnet_nwp/model.py :: NowcastNetNWPModel.__init__.
+
+model:
+  in_radar_c: 10
+  in_nwp_c: 27
+  in_len: 11
+  out_len: 10
+  ngf: 32
+  evo_base_c: 32
+  evo_scale: 1.0
+  warp_mode: "bilinear"
+  eval_seed: 0
+  use_core_10_vars: true
+
+paper: "Skillful nowcasting of extreme precipitation with NowcastNet (Nature 2023), adapted with standard dual-lead 10-var NWP early concatenation"
+repo: "https://codeocean.com/capsule/3935105/tree/v1"
+license: "MIT"
+notes: "Baseline NowcastNet with conventional dual-lead NWP concatenation into Generative_Encoder using the exact same 10 core dynamical/thermodynamic NWP variables as nowcastnet_htfm (keeps Gaussian Noise_Projector, no HTFM random clock)."

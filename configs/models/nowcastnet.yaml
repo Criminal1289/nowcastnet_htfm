@@ -1,0 +1,25 @@
+# Official NowcastNet baseline configuration.
+#
+# Constructor kwargs below are the real keyword arguments of
+# models/nowcastnet/model.py :: NowcastNetModel.__init__.
+
+model:
+  in_radar_c: 10
+  in_nwp_c: 27
+  in_len: 11
+  out_len: 10
+  # Base channel width of the Generative Encoder/Decoder and Noise Projector.
+  ngf: 32
+  # Base channel width of the Evolution Network U-Net.
+  evo_base_c: 32
+  # Divisor applied to evolution output before feeding the generative network.
+  evo_scale: 1.0
+  # Differentiable grid_sample mode for semi-Lagrangian advection during training.
+  warp_mode: "bilinear"
+  # Fixed noise seed used in eval() mode for reproducible scoring.
+  eval_seed: 0
+
+paper: "Skillful nowcasting of extreme precipitation with NowcastNet (Nature 2023), https://doi.org/10.1038/s41586-023-06184-4"
+repo: "https://codeocean.com/capsule/3935105/tree/v1"
+license: "MIT"
+notes: "Official radar-only NowcastNet architecture (Evolution_Network + semi-Lagrangian warp + Generative_Encoder + Noise_Projector + SPADE Generative_Decoder) adapted to the radar_nwp_bench interface."
