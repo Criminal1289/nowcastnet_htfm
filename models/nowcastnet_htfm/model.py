@@ -206,8 +206,10 @@ class DualLeadNWPPerturbationEncoder(nn.Module):
         in_nwp_c: int = 27,
         nwp_vars: Sequence[str] = BENCH_NWP_VARS,
         evol_vars: Sequence[str] = DEFAULT_EVOL_VARS,
+        keep_spatial_mean: bool = False,
     ) -> None:
         super().__init__()
+        self.keep_spatial_mean = bool(keep_spatial_mean)
         avail = tuple(nwp_vars)[:in_nwp_c]
         if evol_vars is not None and all(v in avail for v in evol_vars):
             self.evol_indices: tuple[int, ...] = tuple(avail.index(v) for v in evol_vars)
@@ -268,8 +270,9 @@ class DualLeadNWPPerturbationEncoder(nn.Module):
         if feat.shape[-2:] != latent_hw:
             feat = F.interpolate(feat, size=latent_hw, mode="bilinear", align_corners=False)
 
-        # Complementary to full-res gen_enc: focus bottleneck on zero-mean mesoscale anomalies
-        feat = feat - feat.mean(dim=(-2, -1), keepdim=True)
+        if not self.keep_spatial_mean:
+            # Legacy: focus bottleneck on zero-mean mesoscale anomalies
+            feat = feat - feat.mean(dim=(-2, -1), keepdim=True)
         feat = torch.tanh(feat) * active_mask
         return feat, active_mask
 
@@ -312,6 +315,7 @@ class NWPHTFMPerturbationProjector(nn.Module):
         nwp_vars: Sequence[str] = BENCH_NWP_VARS,
         evol_vars: Sequence[str] = DEFAULT_EVOL_VARS,
         lead_0_zero: bool = True,
+        keep_spatial_mean: bool = False,
     ) -> None:
         super().__init__()
         self.latent_channels = latent_channels
@@ -336,6 +340,7 @@ class NWPHTFMPerturbationProjector(nn.Module):
             in_nwp_c=in_nwp_c,
             nwp_vars=nwp_vars,
             evol_vars=evol_vars,
+            keep_spatial_mean=keep_spatial_mean,
         )
 
         self.in_conv = nn.Conv2d(noise_channels, 64, kernel_size=3, padding=1)
@@ -678,7 +683,7 @@ class Generative_Decoder(nn.Module):
         self.conv_img = nn.Conv2d(nf, self.opt.gen_oc, 3, padding=1)
         self.up = nn.Upsample(scale_factor=2)
 
-    def forward(self, x: torch.Tensor, evo: torch.Tensor) -> torch.Tensor:
+    def forward_features(self, x: torch.Tensor, evo: torch.Tensor) -> torch.Tensor:
         x = self.fc(x)
         x = self.head_0(x, evo)
         x = self.up(x)
@@ -689,7 +694,66 @@ class Generative_Decoder(nn.Module):
         x = self.up(x)
         x = self.up_1(x, evo)
         x = self.up_2(x, evo)
-        return self.conv_img(F.leaky_relu(x, 2e-1))
+        return F.leaky_relu(x, 2e-1)
+
+    def forward(self, x: torch.Tensor, evo: torch.Tensor) -> torch.Tensor:
+        return self.conv_img(self.forward_features(x, evo))
+
+
+CASCADE_THRESHOLDS: tuple[float, ...] = (0.1, 0.5, 1.0, 2.0, 4.0, 8.0)
+
+
+class CascadeTierHead(nn.Module):
+    """Lightweight FiLM-modulated conditional tier head (~0.11M params).
+
+    Reads frozen backbone features + frozen EvoNet forecast + full-resolution
+    10-channel 3D radar summary + full-resolution 10-variable NWP anomalies
+    (zero-bias so --no-nwp is strictly bit-exact zero) + previous-tier probability
+    gating, modulated by the NWP-HTFM heavy-tailed clock log-signature.
+    """
+
+    def __init__(
+        self,
+        dec_c: int,
+        evo_c: int,
+        radar_3d_c: int,
+        nwp_phys_c: int,
+        out_len: int,
+        clock_emb_dim: int,
+        has_prev: bool,
+        hidden_c: int = 48,
+    ) -> None:
+        super().__init__()
+        self.has_prev = has_prev
+        in_c = dec_c + evo_c + radar_3d_c + (2 * out_len if has_prev else 0)
+        self.base_proj = nn.Conv2d(in_c, hidden_c, kernel_size=1)
+        # bias=False guarantees exact zero contribution under --no-nwp
+        self.nwp_proj = nn.Conv2d(nwp_phys_c, hidden_c, kernel_size=1, bias=False)
+        nn.init.zeros_(self.nwp_proj.weight)
+        self.in_norm = nn.GroupNorm(num_groups=min(8, hidden_c), num_channels=hidden_c)
+        self.block1 = _FiLMResBlock(hidden_c, hidden_c, clock_emb_dim)
+        self.block2 = _FiLMResBlock(hidden_c, hidden_c, clock_emb_dim)
+        self.out_conv = nn.Conv2d(hidden_c, out_len, kernel_size=1)
+
+    def forward(
+        self,
+        dec_feat: torch.Tensor,
+        evo_result: torch.Tensor,
+        radar_3d_raw: torch.Tensor,
+        nwp_phys_full: torch.Tensor,
+        clock_emb: torch.Tensor,
+        prev_prob: Optional[torch.Tensor] = None,
+        prev_cond_prob: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        parts = [dec_feat, evo_result, radar_3d_raw]
+        if self.has_prev:
+            assert prev_prob is not None and prev_cond_prob is not None
+            parts.extend([prev_prob, prev_cond_prob])
+        h = self.base_proj(torch.cat(parts, dim=1)) + self.nwp_proj(nwp_phys_full)
+        h = F.silu(self.in_norm(h))
+        h = self.block1(h, clock_emb)
+        h = self.block2(h, clock_emb)
+        return self.out_conv(h)
 
 
 # ---------------------------------------------------------------------------
@@ -721,6 +785,10 @@ class NowcastNetHTFMModel(BasePrecipitationModel):
         eval_deterministic: bool = True,
         evo_ckpt: Optional[str] = None,
         freeze_evo: bool = False,
+        use_cascade_head: bool = False,
+        cascade_hidden: int = 48,
+        use_z_lead: bool = False,
+        keep_spatial_mean: bool = False,
     ) -> None:
         super().__init__(
             in_radar_c=in_radar_c,
@@ -736,6 +804,12 @@ class NowcastNetHTFMModel(BasePrecipitationModel):
         self.eval_deterministic = eval_deterministic
         self.evo_ckpt = evo_ckpt
         self.freeze_evo = bool(freeze_evo)
+        self.use_cascade_head = bool(use_cascade_head)
+        self.use_z_lead = bool(use_z_lead)
+        self.keep_spatial_mean = bool(keep_spatial_mean)
+        self.cascade_thresholds = CASCADE_THRESHOLDS
+        self.frozen_backbone = False
+        self.frozen_tiers: set[int] = set()
 
         if in_radar_c > 1:
             self.radar_proj = nn.Conv2d(in_radar_c, 1, kernel_size=1)
@@ -744,7 +818,8 @@ class NowcastNetHTFMModel(BasePrecipitationModel):
         else:
             self.radar_proj = nn.Identity()
 
-        total_length = in_len + out_len
+        radar_3d_enc_c = 16 if self.use_cascade_head else 0
+        total_length = in_len + out_len + radar_3d_enc_c
         latent_channels = ngf * 2  # matches original Noise_Projector output channels
         opt = SimpleNamespace(
             ngf=ngf,
@@ -771,7 +846,43 @@ class NowcastNetHTFMModel(BasePrecipitationModel):
             nwp_vars=BENCH_NWP_VARS,
             evol_vars=DEFAULT_EVOL_VARS,
             lead_0_zero=lead_0_zero,
+            keep_spatial_mean=self.keep_spatial_mean,
         )
+
+        if self.use_z_lead:
+            # Zero-init per-lead projection (bias=False preserves bit-exact zero under --no-nwp)
+            self.z_lead_to_evo = nn.Conv2d(lead_channels, 1, kernel_size=1, bias=False)
+            nn.init.zeros_(self.z_lead_to_evo.weight)
+        else:
+            self.z_lead_to_evo = None
+
+        if self.use_cascade_head:
+            radar_3d_c = 3 * in_radar_c
+            nwp_phys_c = 2 * len(self.nwp_htfm_projector.nwp_encoder.evol_indices)
+            self.radar_3d_enc = nn.Sequential(
+                nn.Conv2d(radar_3d_c, radar_3d_enc_c, kernel_size=1),
+                nn.GroupNorm(num_groups=4, num_channels=radar_3d_enc_c),
+                nn.SiLU(),
+            )
+            self.cascade_heads = nn.ModuleList(
+                [
+                    CascadeTierHead(
+                        dec_c=ngf,
+                        evo_c=out_len,
+                        radar_3d_c=radar_3d_c,
+                        nwp_phys_c=nwp_phys_c,
+                        out_len=out_len,
+                        clock_emb_dim=clock_emb_dim,
+                        has_prev=(k > 0),
+                        hidden_c=cascade_hidden,
+                    )
+                    for k in range(len(CASCADE_THRESHOLDS))
+                ]
+            )
+            self.register_buffer(
+                "cascade_cal_thresholds",
+                torch.full((len(CASCADE_THRESHOLDS),), 0.5, dtype=torch.float32),
+            )
 
         if evo_ckpt:
             self.load_evo_weights(evo_ckpt)
@@ -810,7 +921,210 @@ class NowcastNetHTFMModel(BasePrecipitationModel):
         if self.freeze_evo:
             self.radar_proj.eval()
             self.evo_net.eval()
+        if self.use_cascade_head:
+            if self.frozen_backbone:
+                self.radar_3d_enc.eval()
+                self.gen_enc.eval()
+                self.nwp_htfm_projector.eval()
+                self.gen_dec.eval()
+            for k in self.frozen_tiers:
+                self.cascade_heads[k].eval()
         return self
+
+    def set_cascade_stage(self, active_tier: int) -> list[nn.Parameter]:
+        """Configure stage-by-stage freezing for cascaded threshold training.
+
+        * active_tier == 0 (0.1 mm): freeze EvoNet; train generative backbone + head[0].
+        * active_tier >= 1 (0.5..8.0 mm): freeze EvoNet + generative backbone + heads[0..k-1];
+          train ONLY cascade_heads[active_tier] (~0.11M params).
+        """
+        assert self.use_cascade_head, "set_cascade_stage requires use_cascade_head=True"
+        self.set_evo_frozen(True)
+        for p in self.parameters():
+            p.requires_grad_(False)
+
+        if active_tier == 0:
+            self.frozen_backbone = False
+            self.frozen_tiers = set(range(1, len(self.cascade_heads)))
+            for mod in (
+                self.radar_3d_enc,
+                self.gen_enc,
+                self.nwp_htfm_projector,
+                self.gen_dec,
+                self.cascade_heads[0],
+            ):
+                for p in mod.parameters():
+                    p.requires_grad_(True)
+        else:
+            self.frozen_backbone = True
+            self.frozen_tiers = set(i for i in range(len(self.cascade_heads)) if i != active_tier)
+            for p in self.cascade_heads[active_tier].parameters():
+                p.requires_grad_(True)
+
+        self.train()
+        return [p for p in self.parameters() if p.requires_grad]
+
+    def _extract_radar_3d(self, x_radar: torch.Tensor, pad_h: int, pad_w: int) -> torch.Tensor:
+        t_in = x_radar.shape[1]
+        r_last = x_radar[:, -1]
+        r_mean = x_radar[:, -min(3, t_in):].mean(dim=1)
+        r_diff = r_last - x_radar[:, max(0, t_in - 4)]
+        raw = torch.cat([r_last, r_mean, r_diff], dim=1)
+        if pad_h > 0 or pad_w > 0:
+            raw = F.pad(raw, (0, pad_w, 0, pad_h), mode="replicate")
+        return raw
+
+    def _extract_nwp_phys_full(
+        self, x_nwp_pad: torch.Tensor, active_mask: torch.Tensor
+    ) -> torch.Tensor:
+        evol_idx = self.nwp_htfm_projector.nwp_encoder.evol_indices
+        if len(evol_idx) == x_nwp_pad.shape[2]:
+            nwp0 = x_nwp_pad[:, 0]
+            nwp1 = x_nwp_pad[:, -1]
+        else:
+            idx = torch.tensor(evol_idx, device=x_nwp_pad.device, dtype=torch.long)
+            nwp0 = x_nwp_pad[:, 0].index_select(dim=1, index=idx)
+            nwp1 = x_nwp_pad[:, -1].index_select(dim=1, index=idx)
+        return torch.cat([nwp0, nwp1 - nwp0], dim=1) * active_mask
+
+    @staticmethod
+    def reconstruct_cascade_mm(
+        cum_probs: list[torch.Tensor],
+        cal_thresholds: torch.Tensor,
+        rain_thresholds: tuple[float, ...] = CASCADE_THRESHOLDS,
+    ) -> torch.Tensor:
+        """Lossless monotonic piecewise-continuous mm reconstruction.
+
+        Guarantees ``(pred_mm >= rain_thresholds[k])`` is bit-exact identical to
+        ``(P_0 >= t_0) & ... & (P_k >= t_k)`` while remaining smooth within every bin.
+        """
+        n_tiers = len(rain_thresholds)
+        ts = [float(cal_thresholds[k].item()) for k in range(n_tiers)]
+        passes: list[torch.Tensor] = []
+        for k in range(n_tiers):
+            cur = cum_probs[k] >= ts[k]
+            passes.append(cur if k == 0 else (passes[-1] & cur))
+
+        # Below 0.1 mm: smooth [0, 0.099)
+        y = 0.099 * (cum_probs[0] / max(ts[0], 1e-4)).clamp(0.0, 1.0)
+        for k in range(n_tiers - 1):
+            lo, hi = rain_thresholds[k], rain_thresholds[k + 1]
+            frac = (cum_probs[k + 1] / max(ts[k + 1], 1e-4)).clamp(0.0, 1.0)
+            in_bin = lo + 0.99 * (hi - lo) * frac
+            y = torch.where(passes[k], in_bin, y)
+        # Highest tier (>= 8.0 mm): smooth [8.0, 15.9]
+        top_lo = rain_thresholds[-1]
+        top_frac = ((cum_probs[-1] - ts[-1]) / max(1.0 - ts[-1], 1e-4)).clamp(0.0, 1.0)
+        y = torch.where(passes[-1], top_lo + 7.9 * top_frac, y)
+        return y.unsqueeze(2)
+
+    def forward_cascade(
+        self,
+        x_radar: torch.Tensor,
+        x_nwp: Optional[torch.Tensor] = None,
+        max_tier: Optional[int] = None,
+    ) -> dict[str, object]:
+        """Forward pass exposing per-tier conditional logits, cumulative probs, and aux log-rain."""
+        assert self.use_cascade_head, "forward_cascade requires use_cascade_head=True"
+        x_nwp = self._check_shapes(x_radar, x_nwp)
+        b, t_in, c_r, h, w = x_radar.shape
+
+        h_pad = max(32, int(math.ceil(h / 32.0)) * 32)
+        w_pad = max(32, int(math.ceil(w / 32.0)) * 32)
+        pad_h = h_pad - h
+        pad_w = w_pad - w
+        if pad_h > 0 or pad_w > 0:
+            t_nwp, c_nwp = x_nwp.shape[1], x_nwp.shape[2]
+            x_nwp_pad = F.pad(
+                x_nwp.reshape(b * t_nwp, c_nwp, h, w),
+                (0, pad_w, 0, pad_h),
+                mode="replicate",
+            ).reshape(b, t_nwp, c_nwp, h_pad, w_pad)
+        else:
+            x_nwp_pad = x_nwp
+
+        # 1. Frozen Evolution Network
+        with torch.set_grad_enabled(torch.is_grad_enabled() and not self.freeze_evo):
+            x_flat = x_radar.reshape(b * t_in, c_r, h, w)
+            input_frames = self.radar_proj(x_flat).reshape(b, t_in, h, w)
+            if pad_h > 0 or pad_w > 0:
+                input_frames = F.pad(input_frames, (0, pad_w, 0, pad_h), mode="replicate")
+            intensity, motion = self.evo_net(input_frames)
+            motion_ = motion.reshape(b, self.out_len, 2, h_pad, w_pad)
+            intensity_ = intensity.reshape(b, self.out_len, 1, h_pad, w_pad)
+            series = []
+            last_frame = input_frames[:, -1:, :, :]
+            grid = make_grid(last_frame)
+            for i in range(self.out_len):
+                last_frame = warp(
+                    last_frame, motion_[:, i], grid, mode=self.warp_mode, padding_mode="border"
+                )
+                last_frame = last_frame + intensity_[:, i]
+                series.append(last_frame)
+            evo_result = torch.cat(series, dim=1)
+            if self.evo_scale != 1.0:
+                evo_result = evo_result / self.evo_scale
+
+        radar_3d_raw = self._extract_radar_3d(x_radar, pad_h, pad_w)
+
+        # 2. Generative backbone (frozen after Stage 2.1)
+        with torch.set_grad_enabled(torch.is_grad_enabled() and not self.frozen_backbone):
+            radar_3d_feat = self.radar_3d_enc(radar_3d_raw)
+            evo_feature = self.gen_enc(torch.cat([input_frames, evo_result, radar_3d_feat], dim=1))
+            use_det = self.eval_deterministic and (not self.training)
+            pert = self.nwp_htfm_projector(
+                x_nwp_pad, batch_size=b, spatial_hw=(h_pad, w_pad), deterministic=use_det
+            )
+            self.last_pert = pert
+            feature = torch.cat([evo_feature, pert.z_latent], dim=1)
+            dec_feat = self.gen_dec.forward_features(feature, evo_result)
+            aux_log = self.gen_dec.conv_img(dec_feat)
+
+        nwp_phys_full = self._extract_nwp_phys_full(x_nwp_pad, pert.nwp_active_mask)
+
+        # 3. Cascaded conditional tier heads
+        stop_k = (len(self.cascade_heads) - 1) if max_tier is None else min(max_tier, len(self.cascade_heads) - 1)
+        cond_logits: list[torch.Tensor] = []
+        cond_probs: list[torch.Tensor] = []
+        cum_probs: list[torch.Tensor] = []
+
+        for k in range(stop_k + 1):
+            tier_grad = torch.is_grad_enabled() and (k not in self.frozen_tiers)
+            with torch.set_grad_enabled(tier_grad):
+                if k == 0:
+                    logit_k = self.cascade_heads[0](
+                        dec_feat, evo_result, radar_3d_raw, nwp_phys_full, pert.clock_emb
+                    )
+                    q_k = torch.sigmoid(logit_k)
+                    p_k = q_k
+                else:
+                    logit_k = self.cascade_heads[k](
+                        dec_feat.detach(),
+                        evo_result.detach(),
+                        radar_3d_raw,
+                        nwp_phys_full,
+                        pert.clock_emb.detach(),
+                        prev_prob=cum_probs[-1].detach(),
+                        prev_cond_prob=cond_probs[-1].detach(),
+                    )
+                    q_k = torch.sigmoid(logit_k)
+                    p_k = cum_probs[-1].detach() * q_k
+            cond_logits.append(logit_k)
+            cond_probs.append(q_k)
+            cum_probs.append(p_k)
+
+        if pad_h > 0 or pad_w > 0:
+            cond_logits = [t[:, :, :h, :w] for t in cond_logits]
+            cond_probs = [t[:, :, :h, :w] for t in cond_probs]
+            cum_probs = [t[:, :, :h, :w] for t in cum_probs]
+            aux_log = aux_log[:, :, :h, :w]
+
+        return {
+            "cond_logits": cond_logits,
+            "cond_probs": cond_probs,
+            "cum_probs": cum_probs,
+            "aux_log": aux_log,
+        }
 
     def forward_evo(
         self,
@@ -877,6 +1191,13 @@ class NowcastNetHTFMModel(BasePrecipitationModel):
         x_nwp: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
+        if self.use_cascade_head:
+            out = self.forward_cascade(x_radar, x_nwp, max_tier=None)
+            self.last_cum_probs = torch.stack(out["cum_probs"], dim=2)
+            return self.reconstruct_cascade_mm(
+                out["cum_probs"], self.cascade_cal_thresholds, self.cascade_thresholds
+            )
+
         x_nwp = self._check_shapes(x_radar, x_nwp)
 
         b, t_in, c_r, h, w = x_radar.shape
@@ -938,10 +1259,132 @@ class NowcastNetHTFMModel(BasePrecipitationModel):
         self.last_pert = pert  # exposed for diagnostics / downstream inspection
 
         feature = torch.cat([evo_feature, pert.z_latent], dim=1)
-        gen_result = self.gen_dec(feature, evo_result)
+        evo_cond = evo_result
+        if self.use_z_lead and self.z_lead_to_evo is not None:
+            zl = pert.z_lead.reshape(
+                b * self.out_len, -1, pert.z_lead.shape[-2], pert.z_lead.shape[-1]
+            )
+            zl_map = self.z_lead_to_evo(zl)
+            zl_up = F.interpolate(
+                zl_map, size=(h_pad, w_pad), mode="bilinear", align_corners=False
+            ).reshape(b, self.out_len, h_pad, w_pad)
+            evo_cond = evo_result + zl_up
+        gen_result = self.gen_dec(feature, evo_cond)
 
         if pad_h > 0 or pad_w > 0:
             gen_result = gen_result[:, :, :h, :w]
 
         log_mm = gen_result.unsqueeze(2)
         return floor_at_zero(torch.expm1(log_mm.clamp(-10.0, 6.0)))
+
+    def forward_with_aux(
+        self,
+        x_radar: torch.Tensor,
+        x_nwp: Optional[torch.Tensor] = None,
+    ) -> dict[str, torch.Tensor]:
+        """Decoupled forward returning pred_mm plus Evolution_Network physical aux fields.
+
+        Produces bit-identical ``pred_mm`` to ``forward()`` while exposing:
+          * ``advect_mm``: pure semi-Lagrangian warp sequence (NowcastNet loss part 1)
+          * ``evo_mm``: full warp + intensity sequence (NowcastNet loss part 2)
+          * ``motion``: 2D optical flow field ``(B, out_len, 2, H, W)`` (loss part 3)
+        """
+        x_nwp = self._check_shapes(x_radar, x_nwp)
+        b, t_in, c_r, h, w = x_radar.shape
+
+        h_pad = max(32, int(math.ceil(h / 32.0)) * 32)
+        w_pad = max(32, int(math.ceil(w / 32.0)) * 32)
+        pad_h = h_pad - h
+        pad_w = w_pad - w
+        if pad_h > 0 or pad_w > 0:
+            t_nwp, c_nwp = x_nwp.shape[1], x_nwp.shape[2]
+            x_nwp_pad = F.pad(
+                x_nwp.reshape(b * t_nwp, c_nwp, h, w),
+                (0, pad_w, 0, pad_h),
+                mode="replicate",
+            ).reshape(b, t_nwp, c_nwp, h_pad, w_pad)
+        else:
+            x_nwp_pad = x_nwp
+
+        with torch.set_grad_enabled(torch.is_grad_enabled() and not self.freeze_evo):
+            x_flat = x_radar.reshape(b * t_in, c_r, h, w)
+            input_frames = self.radar_proj(x_flat).reshape(b, t_in, h, w)
+            if pad_h > 0 or pad_w > 0:
+                input_frames = F.pad(input_frames, (0, pad_w, 0, pad_h), mode="replicate")
+
+            intensity, motion = self.evo_net(input_frames)
+            motion_ = motion.reshape(b, self.out_len, 2, h_pad, w_pad)
+            intensity_ = intensity.reshape(b, self.out_len, 1, h_pad, w_pad)
+
+            advect_series = []
+            evo_series = []
+            advect_frame = input_frames[:, -1:, :, :]
+            evo_frame = input_frames[:, -1:, :, :]
+            grid = make_grid(evo_frame)
+            for i in range(self.out_len):
+                advect_frame = warp(
+                    advect_frame,
+                    motion_[:, i],
+                    grid,
+                    mode=self.warp_mode,
+                    padding_mode="border",
+                )
+                advect_series.append(advect_frame)
+                evo_frame = warp(
+                    evo_frame,
+                    motion_[:, i],
+                    grid,
+                    mode=self.warp_mode,
+                    padding_mode="border",
+                )
+                evo_frame = evo_frame + intensity_[:, i]
+                evo_series.append(evo_frame)
+            advect_result = torch.cat(advect_series, dim=1)
+            evo_result = torch.cat(evo_series, dim=1)
+
+            if self.evo_scale != 1.0:
+                advect_result = advect_result / self.evo_scale
+                evo_result = evo_result / self.evo_scale
+
+        evo_feature = self.gen_enc(torch.cat([input_frames, evo_result], dim=1))
+        use_det = self.eval_deterministic and (not self.training)
+        pert = self.nwp_htfm_projector(
+            x_nwp_pad,
+            batch_size=b,
+            spatial_hw=(h_pad, w_pad),
+            deterministic=use_det,
+        )
+        self.last_pert = pert
+
+        feature = torch.cat([evo_feature, pert.z_latent], dim=1)
+        evo_cond = evo_result
+        if self.use_z_lead and self.z_lead_to_evo is not None:
+            zl = pert.z_lead.reshape(
+                b * self.out_len, -1, pert.z_lead.shape[-2], pert.z_lead.shape[-1]
+            )
+            zl_map = self.z_lead_to_evo(zl)
+            zl_up = F.interpolate(
+                zl_map, size=(h_pad, w_pad), mode="bilinear", align_corners=False
+            ).reshape(b, self.out_len, h_pad, w_pad)
+            evo_cond = evo_result + zl_up
+        gen_result = self.gen_dec(feature, evo_cond)
+
+        if pad_h > 0 or pad_w > 0:
+            gen_result = gen_result[:, :, :h, :w]
+            advect_crop = advect_result[:, :, :h, :w]
+            evo_crop = evo_result[:, :, :h, :w]
+            motion_crop = motion_[:, :, :, :h, :w]
+        else:
+            advect_crop = advect_result
+            evo_crop = evo_result
+            motion_crop = motion_
+
+        pred_mm = floor_at_zero(torch.expm1(gen_result.unsqueeze(2).clamp(-10.0, 6.0)))
+        advect_mm = floor_at_zero(torch.expm1(advect_crop.unsqueeze(2).clamp(-10.0, 6.0)))
+        evo_mm = floor_at_zero(torch.expm1(evo_crop.unsqueeze(2).clamp(-10.0, 6.0)))
+        return {
+            "pred_mm": pred_mm,
+            "advect_mm": advect_mm,
+            "evo_mm": evo_mm,
+            "motion": motion_crop,
+        }

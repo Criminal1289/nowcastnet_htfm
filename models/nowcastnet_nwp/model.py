@@ -355,9 +355,115 @@ class Noise_Projector(nn.Module):
         return x
 
 
+def _nwp_sample_mask(
+    x_nwp: Optional[torch.Tensor],
+    batch_size: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    """Per-sample mask (B, 1, 1, 1) ensuring exact zero NWP offset under --no-nwp."""
+    if x_nwp is None:
+        return torch.zeros((batch_size, 1, 1, 1), device=device, dtype=dtype)
+    max_abs = x_nwp.detach().abs().amax(dim=(1, 2, 3, 4))
+    return (max_abs > 0).to(dtype=dtype).view(batch_size, 1, 1, 1)
+
+
+class TimeAlignedNWPLatentEncoder(nn.Module):
+    """Time-aligned 6-minute NWP encoder projecting into the H/8 latent space.
+
+    Constructs the 10-frame forecast-aligned NWP evolution sequence over
+    ``k = 1..out_len`` (``+6m .. +60m``) via linear interpolation between
+    ``nwp0`` (issue hour) and ``nwp1`` (forecast hour) together with the
+    explicit hourly tendency ``d_nwp = nwp1 - nwp0``, encodes each aligned
+    step with shared spatial weights down to ``H/8 x W/8``, and aggregates
+    into a ``latent_channels`` (``2 * ngf``) tensor that fuses cleanly with
+    NowcastNet's Gaussian ``Noise_Projector`` at the decoder bottleneck.
+    """
+
+    def __init__(
+        self,
+        nwp_used_c: int,
+        out_len: int = 10,
+        latent_channels: int = 64,
+        hidden_c: int = 48,
+    ) -> None:
+        super().__init__()
+        self.nwp_used_c = nwp_used_c
+        self.out_len = out_len
+        self.latent_channels = latent_channels
+
+        tau = torch.arange(1, out_len + 1, dtype=torch.float32) / float(out_len)
+        self.register_buffer("default_tau", tau.view(1, out_len, 1, 1, 1), persistent=False)
+
+        # Shared spatial downsampler (H -> H/2 -> H/4 -> H/8) on per-step [nwp_k, d_nwp]
+        self.spatial_enc = nn.Sequential(
+            nn.Conv2d(2 * nwp_used_c, hidden_c, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.GroupNorm(min(8, hidden_c), hidden_c),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(hidden_c, hidden_c, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.GroupNorm(min(8, hidden_c), hidden_c),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(hidden_c, hidden_c, kernel_size=3, stride=2, padding=1, bias=False),
+            nn.GroupNorm(min(8, hidden_c), hidden_c),
+            nn.SiLU(inplace=True),
+        )
+        # Temporal fusion across the out_len aligned 6-minute slices
+        self.temporal_proj = nn.Sequential(
+            nn.Conv2d(out_len * hidden_c, latent_channels, kernel_size=1, bias=False),
+            nn.GroupNorm(min(8, latent_channels), latent_channels),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(latent_channels, latent_channels, kernel_size=3, padding=1, bias=False),
+        )
+        # Zero-init final projection so training starts smoothly from pure NowcastNet
+        nn.init.zeros_(self.temporal_proj[-1].weight)
+
+    def forward(
+        self,
+        nwp0: torch.Tensor,
+        nwp1: torch.Tensor,
+        latent_hw: tuple[int, int],
+        active_mask: torch.Tensor,
+        nwp_lead: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        b, c, h, w = nwp0.shape
+        device, dtype = nwp0.device, nwp0.dtype
+
+        if nwp_lead is not None and nwp_lead.ndim == 2 and nwp_lead.shape[1] >= 2:
+            # Exact minute-level interpolation when lead offsets (l0, l1) are provided
+            l0 = nwp_lead[:, 0].to(device=device, dtype=dtype).view(b, 1)
+            l1 = nwp_lead[:, 1].to(device=device, dtype=dtype).view(b, 1)
+            denom = (l1 - l0).clamp_min(1.0)
+            steps = (torch.arange(1, self.out_len + 1, device=device, dtype=dtype) * 6.0).view(1, self.out_len)
+            tau = ((steps - l0) / denom).clamp(0.0, 1.0).view(b, self.out_len, 1, 1, 1)
+        else:
+            tau = self.default_tau.to(device=device, dtype=dtype).expand(b, -1, -1, -1, -1)
+
+        d_nwp = nwp1 - nwp0  # (B, C, H, W)
+        nwp0_exp = nwp0.unsqueeze(1)
+        d_exp = d_nwp.unsqueeze(1).expand(-1, self.out_len, -1, -1, -1)
+        nwp_seq = nwp0_exp + tau * d_exp  # (B, out_len, C, H, W)
+
+        step_in = torch.cat([nwp_seq, d_exp], dim=2).reshape(b * self.out_len, 2 * c, h, w)
+        feat = self.spatial_enc(step_in)
+        if feat.shape[-2:] != latent_hw:
+            feat = F.interpolate(feat, size=latent_hw, mode="bilinear", align_corners=False)
+        feat = feat.reshape(b, self.out_len * feat.shape[1], latent_hw[0], latent_hw[1])
+        z_nwp = self.temporal_proj(feat)
+        return z_nwp * active_mask
+
+
 @register_model("nowcastnet_nwp")
 class NowcastNetNWPModel(BasePrecipitationModel):
-    """Official NowcastNet baseline with conventional dual-lead NWP concatenation."""
+    """Official NowcastNet baseline with configurable NWP fusion.
+
+    Supports two strictly decoupled modes via ``nwp_fusion``:
+      * ``"early_concat"`` (default, legacy): concatenates dual-lead NWP directly
+        into ``Generative_Encoder`` (preserved bit-for-bit for existing checkpoints).
+      * ``"latent_aligned"`` (time-aligned H/8 latent fusion): keeps
+        ``Generative_Encoder`` pure-radar and injects 6-minute time-aligned NWP
+        evolution into the ``H/8`` decoder bottleneck alongside Gaussian
+        ``Noise_Projector`` (controlled 2x2 ablation counterpart to ``nowcastnet_htfm``).
+    """
 
     def __init__(
         self,
@@ -372,6 +478,7 @@ class NowcastNetNWPModel(BasePrecipitationModel):
         warp_mode: str = "bilinear",
         eval_seed: int = 0,
         use_core_10_vars: bool = True,
+        nwp_fusion: str = "early_concat",
     ) -> None:
         super().__init__(
             in_radar_c=in_radar_c,
@@ -380,12 +487,15 @@ class NowcastNetNWPModel(BasePrecipitationModel):
             out_len=out_len,
             out_channels=out_channels,
         )
+        if nwp_fusion not in ("early_concat", "latent_aligned"):
+            raise ValueError(f"Unsupported nwp_fusion={nwp_fusion!r}")
         self.ngf = ngf
         self.evo_base_c = evo_base_c
         self.evo_scale = evo_scale
         self.warp_mode = warp_mode
         self.eval_seed = eval_seed
         self.use_core_10_vars = use_core_10_vars
+        self.nwp_fusion = nwp_fusion
 
         avail = tuple(BENCH_NWP_VARS)[:in_nwp_c]
         if use_core_10_vars and all(v in avail for v in DEFAULT_EVOL_VARS):
@@ -401,7 +511,11 @@ class NowcastNetNWPModel(BasePrecipitationModel):
         else:
             self.radar_proj = nn.Identity()
 
-        gen_enc_in = in_len + out_len + 2 * nwp_used_c
+        gen_enc_in = (
+            in_len + out_len + 2 * nwp_used_c
+            if nwp_fusion == "early_concat"
+            else in_len + out_len
+        )
         opt = SimpleNamespace(
             ngf=ngf,
             ic_feature=ngf * 10,
@@ -412,6 +526,18 @@ class NowcastNetNWPModel(BasePrecipitationModel):
         self.gen_enc = Generative_Encoder(gen_enc_in, base_c=ngf)
         self.gen_dec = Generative_Decoder(opt)
         self.proj = Noise_Projector(ngf)
+
+        if nwp_fusion == "latent_aligned":
+            self.nwp_latent_enc = TimeAlignedNWPLatentEncoder(
+                nwp_used_c=nwp_used_c,
+                out_len=out_len,
+                latent_channels=ngf * 2,
+                hidden_c=48,
+            )
+            self.nwp_scale = nn.Parameter(torch.tensor(1.0))
+        else:
+            self.nwp_latent_enc = None
+            self.nwp_scale = None
 
     def _sample_noise(
         self, batch: int, h32: int, w32: int, device: torch.device, dtype: torch.dtype
@@ -429,6 +555,7 @@ class NowcastNetNWPModel(BasePrecipitationModel):
         x_nwp: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
+        active_mask = _nwp_sample_mask(x_nwp, x_radar.shape[0], x_radar.device, x_radar.dtype)
         x_nwp = self._check_shapes(x_radar, x_nwp)
 
         b, t_in, c_r, h, w = x_radar.shape
@@ -442,7 +569,6 @@ class NowcastNetNWPModel(BasePrecipitationModel):
             idx = torch.tensor(self.evol_indices, device=x_nwp.device, dtype=torch.long)
             nwp0 = x_nwp[:, 0].index_select(dim=1, index=idx)
             nwp1 = x_nwp[:, -1].index_select(dim=1, index=idx)
-        nwp_pair = torch.cat([nwp0, nwp1], dim=1)  # (B, 2*nwp_used_c, H, W)
 
         h_pad = max(32, int(math.ceil(h / 32.0)) * 32)
         w_pad = max(32, int(math.ceil(w / 32.0)) * 32)
@@ -450,7 +576,8 @@ class NowcastNetNWPModel(BasePrecipitationModel):
         pad_w = w_pad - w
         if pad_h > 0 or pad_w > 0:
             input_frames = F.pad(input_frames, (0, pad_w, 0, pad_h), mode="replicate")
-            nwp_pair = F.pad(nwp_pair, (0, pad_w, 0, pad_h), mode="replicate")
+            nwp0 = F.pad(nwp0, (0, pad_w, 0, pad_h), mode="replicate")
+            nwp1 = F.pad(nwp1, (0, pad_w, 0, pad_h), mode="replicate")
 
         # 1. Official Evolution Network + semi-Lagrangian warp
         intensity, motion = self.evo_net(input_frames)
@@ -475,15 +602,30 @@ class NowcastNetNWPModel(BasePrecipitationModel):
         if self.evo_scale != 1.0:
             evo_result = evo_result / self.evo_scale
 
-        # 2. Generative Network with conventional NWP concat + Gaussian Noise_Projector
-        evo_feature = self.gen_enc(torch.cat([input_frames, evo_result, nwp_pair], dim=1))
-
+        # 2. Generative Network: decoupled early_concat (legacy) vs latent_aligned (time-aligned H/8)
         noise = self._sample_noise(
             b, h_pad // 32, w_pad // 32, device=x_radar.device, dtype=x_radar.dtype
         )
         noise_feature = F.pixel_shuffle(self.proj(noise), upscale_factor=4)
 
-        feature = torch.cat([evo_feature, noise_feature], dim=1)
+        if self.nwp_fusion == "latent_aligned":
+            assert self.nwp_latent_enc is not None and self.nwp_scale is not None
+            evo_feature = self.gen_enc(torch.cat([input_frames, evo_result], dim=1))
+            nwp_lead = kwargs.get("nwp_lead", getattr(self, "nwp_lead", None))
+            z_nwp = self.nwp_latent_enc(
+                nwp0,
+                nwp1,
+                latent_hw=(h_pad // 8, w_pad // 8),
+                active_mask=active_mask,
+                nwp_lead=nwp_lead,
+            )
+            latent_feature = noise_feature + self.nwp_scale * z_nwp
+            feature = torch.cat([evo_feature, latent_feature], dim=1)
+        else:
+            nwp_pair = torch.cat([nwp0, nwp1], dim=1)  # (B, 2*nwp_used_c, H_pad, W_pad)
+            evo_feature = self.gen_enc(torch.cat([input_frames, evo_result, nwp_pair], dim=1))
+            feature = torch.cat([evo_feature, noise_feature], dim=1)
+
         gen_result = self.gen_dec(feature, evo_result)
 
         if pad_h > 0 or pad_w > 0:
