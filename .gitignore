@@ -4,7 +4,6 @@ __pycache__/
 .pytest_cache/
 
 # Ignored non-core directories
-scripts/
 tests/
 tools/
 
