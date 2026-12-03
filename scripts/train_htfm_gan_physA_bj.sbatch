@@ -24,7 +24,7 @@ export PYTHONPATH="${SLURM_SUBMIT_DIR}:${PYTHONPATH:-}"
 
 DATA_ROOT="${DATA_ROOT:-/home/zyh/zt/data/BJ_mmap}"
 OUT_ROOT="${OUT_ROOT:-runs}"
-EPOCHS="${EPOCHS:-100}"
+EPOCHS="${EPOCHS:-40}"
 SEED="${SEED:-0}"
 
 mkdir -p "${OUT_ROOT}" run_logs/slurm
@@ -42,7 +42,7 @@ python scripts/train_htfm_gan.py \
     --packed \
     --out-dir "${OUT_ROOT}" \
     --use-z-lead \
-    --keep-spatial-mean \
+    --projector-weight-decay 1e-2 \
     --loss-type nowcastnet_pinball \
     --pinball-tau 0.65 \
     --mass-weight 0.25 \

@@ -171,7 +171,7 @@ def main() -> int:
         help="optional warm-start generator checkpoint",
     )
     ap.add_argument("--no-nwp", action="store_true")
-    ap.add_argument("--epochs", type=int, default=100)
+    ap.add_argument("--epochs", type=int, default=40)
     ap.add_argument("--batch-size", type=int, default=8)
     ap.add_argument("--val-batch-size", type=int, default=4)
     ap.add_argument("--num-workers", type=int, default=4)
@@ -182,6 +182,26 @@ def main() -> int:
     ap.add_argument("--d-lr-max", type=float, default=2e-4)
     ap.add_argument("--min-lr", type=float, default=1e-5)
     ap.add_argument("--weight-decay", type=float, default=5e-4)
+    ap.add_argument(
+        "--projector-weight-decay",
+        type=float,
+        default=1e-2,
+        help="weight decay dedicated to nwp_htfm_projector parameters",
+    )
+    ap.add_argument("--scale-clip", type=float, default=5.0)
+    ap.add_argument("--nwp-drop-prob", type=float, default=0.25)
+    ap.add_argument("--eps-zero-prob", type=float, default=0.25)
+    ap.add_argument("--dropout-p", type=float, default=0.15)
+    ap.add_argument("--no-group-norm", action="store_true", help="fallback to BatchNorm2d in Generative_Encoder")
+    ap.add_argument(
+        "--evo-no-group-norm",
+        action="store_true",
+        help="fallback to BatchNorm2d in Evolution_Network (for loading legacy BN evo_ckpt)",
+    )
+    ap.add_argument("--no-detach-warp", action="store_true", help="disable step-wise stop-gradient in warp rollout")
+    ap.add_argument("--eval-deterministic", action="store_true", help="use deterministic zero-noise eval instead of K-member ensemble")
+    ap.add_argument("--eval-ensemble-k", type=int, default=4)
+    ap.add_argument("--eval-seed", type=int, default=1234)
     ap.add_argument("--alpha-csi", type=float, default=0.20)
     ap.add_argument("--tail-csi-weight", type=float, default=0.0, help="extra log1p-space soft CSI weight on (4.0, 8.0) mm")
     ap.add_argument("--tail-reg-weight", type=float, default=0.0, help="extra continuous heavy-tail (>2mm) Pinball regression weight")
@@ -257,6 +277,16 @@ def main() -> int:
         "use_cascade_head": False,
         "use_z_lead": bool(args.use_z_lead),
         "keep_spatial_mean": bool(args.keep_spatial_mean),
+        "scale_clip": float(args.scale_clip),
+        "nwp_drop_prob": float(args.nwp_drop_prob),
+        "eps_zero_prob": float(args.eps_zero_prob),
+        "dropout_p": float(args.dropout_p),
+        "use_group_norm": not bool(args.no_group_norm),
+        "evo_use_group_norm": not bool(args.evo_no_group_norm),
+        "detach_warp": not bool(args.no_detach_warp),
+        "eval_deterministic": bool(args.eval_deterministic),
+        "eval_ensemble_k": int(args.eval_ensemble_k),
+        "eval_seed": int(args.eval_seed),
     }
     if args.evo_ckpt:
         mkwargs["evo_ckpt"] = args.evo_ckpt
@@ -284,11 +314,21 @@ def main() -> int:
 
     disc = TemporalPatchDiscriminator(in_len=11, out_len=10, base_c=args.d_base_c).to(device)
 
-    g_params = [p for p in gen.parameters() if p.requires_grad]
+    g_backbone_params = [
+        p for n, p in gen.named_parameters()
+        if p.requires_grad and not n.startswith("nwp_htfm_projector.")
+    ]
+    g_proj_params = [
+        p for n, p in gen.named_parameters()
+        if p.requires_grad and n.startswith("nwp_htfm_projector.")
+    ]
+    g_params = g_backbone_params + g_proj_params
     d_params = list(disc.parameters())
     print(
         f"GAN Stage-2 HTFM: G_trainable={sum(p.numel() for p in g_params):,} "
-        f"(frozen_evo={sum(p.numel() for p in gen.parameters()) - sum(p.numel() for p in g_params):,}) "
+        f"(backbone={sum(p.numel() for p in g_backbone_params):,} wd={args.weight_decay:g}, "
+        f"projector={sum(p.numel() for p in g_proj_params):,} wd={args.projector_weight_decay:g}, "
+        f"frozen_evo={sum(p.numel() for p in gen.parameters()) - sum(p.numel() for p in g_params):,}) "
         f"| D_params={sum(p.numel() for p in d_params):,} | mode={mode} | device={device} "
         f"| ema_for_d={not args.no_ema_for_d}"
     )
@@ -318,7 +358,12 @@ def main() -> int:
     else:
         phys_criterion = None
     print(f"GAN Loss Mode: {args.loss_type} (adv_weight={args.adv_weight}, phys_evo_w={args.phys_evo_weight})")
-    opt_g = torch.optim.AdamW(g_params, lr=args.g_lr, betas=(0.9, 0.999), weight_decay=args.weight_decay)
+    g_param_groups = []
+    if g_backbone_params:
+        g_param_groups.append({"params": g_backbone_params, "weight_decay": args.weight_decay})
+    if g_proj_params:
+        g_param_groups.append({"params": g_proj_params, "weight_decay": args.projector_weight_decay})
+    opt_g = torch.optim.AdamW(g_param_groups, lr=args.g_lr, betas=(0.9, 0.999))
     opt_d = torch.optim.AdamW(d_params, lr=args.d_lr, betas=(0.5, 0.999), weight_decay=1e-4)
     sched_g = torch.optim.lr_scheduler.CosineAnnealingLR(
         opt_g, T_max=max(args.epochs, 1), eta_min=args.min_lr
@@ -401,12 +446,15 @@ def main() -> int:
                 for p in d_params:
                     p.requires_grad_(True)
                 if not args.no_ema_for_d:
-                    # Feed slower EMA(G) distribution to D so G evolves smoothly behind D
+                    # Feed single stochastic draw from EMA(G) to D (avoid 4x ensemble blur/overhead on every train step)
                     gen.eval()
                     ema.apply_to(gen)
+                    orig_eval_k = gen.eval_ensemble_k
+                    gen.eval_ensemble_k = 1
                     with torch.no_grad():
                         fake_mm_det = gen(x_r, x_n_model).clamp_min(0.0)
                         fake_log_det = torch.log1p(fake_mm_det.squeeze(2))
+                    gen.eval_ensemble_k = orig_eval_k
                     ema.restore(gen)
                     gen.train()
                     if args.freeze_evo:

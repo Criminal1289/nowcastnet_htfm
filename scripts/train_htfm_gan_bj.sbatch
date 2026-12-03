@@ -24,13 +24,13 @@ export PYTHONPATH="${SLURM_SUBMIT_DIR}:${PYTHONPATH:-}"
 
 DATA_ROOT="${DATA_ROOT:-/home/zyh/zt/data/BJ_mmap}"
 OUT_ROOT="${OUT_ROOT:-runs}"
-EPOCHS="${EPOCHS:-100}"
+EPOCHS="${EPOCHS:-40}"
 SEED="${SEED:-0}"
 
 mkdir -p "${OUT_ROOT}" run_logs/slurm
 
 echo "=========================================================="
-echo " End-to-End Decoupled GAN + EMA HTFM (z_lead + mean)  $(date -Is)"
+echo " End-to-End Decoupled GAN + EMA HTFM (z_lead + GN + K=4)  $(date -Is)"
 echo "   job_id   : ${SLURM_JOB_ID:-local}"
 echo "   epochs   : ${EPOCHS}"
 echo "=========================================================="
@@ -41,7 +41,7 @@ python scripts/train_htfm_gan.py \
     --packed \
     --out-dir "${OUT_ROOT}" \
     --use-z-lead \
-    --keep-spatial-mean \
+    --projector-weight-decay 1e-2 \
     --epochs "${EPOCHS}" \
     --seed "${SEED}" | tee "${TRAIN_TMP}"
 

@@ -19,10 +19,20 @@ model:
   clock_type: "alpha_stable"
   clock_steps: 32
   clock_alpha: 1.7
+  scale_clip: 5.0
   logsig_order: 2
   clock_emb_dim: 128
   lead_0_zero: true
-  eval_deterministic: true
+  nwp_drop_prob: 0.25
+  eps_zero_prob: 0.25
+  dropout_p: 0.15
+  use_group_norm: true
+  evo_use_group_norm: true
+  detach_warp: true
+  eval_deterministic: false
+  eval_ensemble_k: 4
+  eval_seed: 1234
+  keep_spatial_mean: false
 
 paper: "NowcastNet (Zhang et al., Nature 2023) + Heavy-Tailed Flow Matching Random-Clock Perturbation & Dual-Lead NWP Forcing"
 repo: null

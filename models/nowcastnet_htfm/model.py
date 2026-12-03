@@ -70,6 +70,14 @@ def _nwp_sample_mask(
     return (max_abs > 0).to(dtype=dtype).view(batch_size, 1, 1, 1)
 
 
+def _make_gn(num_channels: int, max_groups: int = 8) -> nn.GroupNorm:
+    """选择 <= max_groups 且能整除 num_channels 的最大分组数，兼容奇数/质数输入通道（如 in_len=11）。"""
+    g = min(max_groups, num_channels)
+    while g > 1 and (num_channels % g) != 0:
+        g -= 1
+    return nn.GroupNorm(num_groups=g, num_channels=num_channels)
+
+
 class RandomClockSampler(nn.Module):
     """随机时钟采样器：采样单调非降路径 T_{[0,1]}（T_0 = 0）。"""
 
@@ -79,7 +87,7 @@ class RandomClockSampler(nn.Module):
         n_steps: int = 32,
         alpha: float = 1.7,
         student_df: float = 4.0,
-        scale_clip: Optional[float] = 100.0,
+        scale_clip: Optional[float] = 5.0,
     ) -> None:
         super().__init__()
         if clock_type == "alpha_stable" and not (1.0 < alpha < 2.0):
@@ -196,7 +204,7 @@ class TruncatedLogSignature2D(nn.Module):
 
 
 class DualLeadNWPPerturbationEncoder(nn.Module):
-    """双时效 NWP 局地对流物理扰动编码器（10 核心动力热力变量 + 空间零均值异常 + tanh 有界 + 末层零初始化）。"""
+    """双时效 NWP 局地对流物理扰动编码器（10 核心动力热力变量 + 空间零均值异常 + 样本级 NWP Dropout + tanh 有界 + 末层零初始化）。"""
 
     def __init__(
         self,
@@ -207,9 +215,11 @@ class DualLeadNWPPerturbationEncoder(nn.Module):
         nwp_vars: Sequence[str] = BENCH_NWP_VARS,
         evol_vars: Sequence[str] = DEFAULT_EVOL_VARS,
         keep_spatial_mean: bool = False,
+        nwp_drop_prob: float = 0.25,
     ) -> None:
         super().__init__()
         self.keep_spatial_mean = bool(keep_spatial_mean)
+        self.nwp_drop_prob = float(nwp_drop_prob)
         avail = tuple(nwp_vars)[:in_nwp_c]
         if evol_vars is not None and all(v in avail for v in evol_vars):
             self.evol_indices: tuple[int, ...] = tuple(avail.index(v) for v in evol_vars)
@@ -229,7 +239,7 @@ class DualLeadNWPPerturbationEncoder(nn.Module):
             c_out = hidden_channels if i < n_down - 1 else out_channels
             layers.extend([
                 nn.Conv2d(c_in, c_out, kernel_size=3, stride=2, padding=1),
-                nn.GroupNorm(num_groups=min(8, c_out), num_channels=c_out),
+                _make_gn(c_out),
                 nn.SiLU(),
             ])
             c_in = c_out
@@ -256,6 +266,13 @@ class DualLeadNWPPerturbationEncoder(nn.Module):
             )
             return zero_feat, active_mask
 
+        # 训练期样本级 NWP 模态 Dropout（迫使主干以雷达物理演化为主，抑制背景过拟合）
+        if self.training and self.nwp_drop_prob > 0.0:
+            keep = (
+                torch.rand((batch_size, 1, 1, 1), device=device) >= self.nwp_drop_prob
+            ).to(dtype=dtype)
+            active_mask = active_mask * keep
+
         if len(self.evol_indices) == x_nwp.shape[2]:
             nwp0 = x_nwp[:, 0]
             nwp1 = x_nwp[:, -1]
@@ -271,7 +288,6 @@ class DualLeadNWPPerturbationEncoder(nn.Module):
             feat = F.interpolate(feat, size=latent_hw, mode="bilinear", align_corners=False)
 
         if not self.keep_spatial_mean:
-            # Legacy: focus bottleneck on zero-mean mesoscale anomalies
             feat = feat - feat.mean(dim=(-2, -1), keepdim=True)
         feat = torch.tanh(feat) * active_mask
         return feat, active_mask
@@ -282,9 +298,9 @@ class _FiLMResBlock(nn.Module):
 
     def __init__(self, in_ch: int, out_ch: int, cond_dim: int) -> None:
         super().__init__()
-        self.norm1 = nn.GroupNorm(num_groups=min(8, in_ch), num_channels=in_ch)
+        self.norm1 = _make_gn(in_ch)
         self.conv1 = nn.Conv2d(in_ch, out_ch, kernel_size=3, padding=1)
-        self.norm2 = nn.GroupNorm(num_groups=min(8, out_ch), num_channels=out_ch)
+        self.norm2 = _make_gn(out_ch)
         self.conv2 = nn.Conv2d(out_ch, out_ch, kernel_size=3, padding=1)
         self.film = nn.Linear(cond_dim, out_ch * 2)
         self.skip = nn.Conv2d(in_ch, out_ch, kernel_size=1) if in_ch != out_ch else nn.Identity()
@@ -309,6 +325,7 @@ class NWPHTFMPerturbationProjector(nn.Module):
         clock_type: Literal["alpha_stable", "student_t", "gaussian"] = "alpha_stable",
         clock_steps: int = 32,
         clock_alpha: float = 1.7,
+        scale_clip: Optional[float] = 5.0,
         logsig_order: Literal[1, 2, 3] = 2,
         clock_emb_dim: int = 128,
         in_nwp_c: int = 27,
@@ -316,6 +333,8 @@ class NWPHTFMPerturbationProjector(nn.Module):
         evol_vars: Sequence[str] = DEFAULT_EVOL_VARS,
         lead_0_zero: bool = True,
         keep_spatial_mean: bool = False,
+        nwp_drop_prob: float = 0.25,
+        eps_zero_prob: float = 0.25,
     ) -> None:
         super().__init__()
         self.latent_channels = latent_channels
@@ -323,11 +342,13 @@ class NWPHTFMPerturbationProjector(nn.Module):
         self.lead_channels = lead_channels
         self.out_len = out_len
         self.lead_0_zero = lead_0_zero
+        self.eps_zero_prob = float(eps_zero_prob)
 
         self.clock_sampler = RandomClockSampler(
             clock_type=clock_type,
             n_steps=clock_steps,
             alpha=clock_alpha,
+            scale_clip=scale_clip,
         )
         self.logsig_encoder = TruncatedLogSignature2D(
             order=logsig_order,
@@ -341,6 +362,7 @@ class NWPHTFMPerturbationProjector(nn.Module):
             nwp_vars=nwp_vars,
             evol_vars=evol_vars,
             keep_spatial_mean=keep_spatial_mean,
+            nwp_drop_prob=nwp_drop_prob,
         )
 
         self.in_conv = nn.Conv2d(noise_channels, 64, kernel_size=3, padding=1)
@@ -367,20 +389,34 @@ class NWPHTFMPerturbationProjector(nn.Module):
         device = x_nwp.device if x_nwp is not None else self.in_conv.weight.device
         dtype = x_nwp.dtype if x_nwp is not None else self.in_conv.weight.dtype
         latent_hw = (spatial_hw[0] // 8, spatial_hw[1] // 8)
+        unit_clock = (
+            self.clock_sampler.time_grid.to(device=device, dtype=dtype)
+            .unsqueeze(0)
+            .expand(batch_size, -1)
+        )
 
         if deterministic:
-            clock_path = self.clock_sampler.time_grid.to(device=device, dtype=dtype).unsqueeze(0).expand(batch_size, -1)
+            clock_path = unit_clock
+            if eps_noise is None:
+                eps_noise = torch.zeros(
+                    (batch_size, self.noise_channels, *latent_hw), device=device, dtype=dtype
+                )
         else:
             clock_path = self.clock_sampler(batch_size, device, dtype)
+            if eps_noise is None:
+                eps_noise = torch.randn(
+                    (batch_size, self.noise_channels, *latent_hw), device=device, dtype=dtype
+                )
+            # 训练期以 eps_zero_prob 对齐确定性路径，避免验证期分布跳变
+            if self.training and self.eps_zero_prob > 0.0:
+                stoch_mask = (
+                    torch.rand((batch_size, 1), device=device) >= self.eps_zero_prob
+                ).to(dtype=dtype)
+                clock_path = stoch_mask * clock_path + (1.0 - stoch_mask) * unit_clock
+                eps_noise = eps_noise * stoch_mask.view(batch_size, 1, 1, 1)
 
         clock_emb = self.logsig_encoder(self.clock_sampler.time_grid, clock_path)
         clock_scale = torch.sqrt(clock_path[:, -1].clamp_min(1e-6)).view(batch_size, 1, 1, 1)
-
-        if eps_noise is None:
-            if deterministic:
-                eps_noise = torch.zeros((batch_size, self.noise_channels, *latent_hw), device=device, dtype=dtype)
-            else:
-                eps_noise = torch.randn((batch_size, self.noise_channels, *latent_hw), device=device, dtype=dtype)
         z_stochastic = clock_scale * eps_noise
 
         z_phys, active_mask = self.nwp_encoder(x_nwp, batch_size, latent_hw, device, dtype)
@@ -392,7 +428,9 @@ class NWPHTFMPerturbationProjector(nn.Module):
 
         tau = self.lead_weights.to(device=device, dtype=dtype)
         lead_idx = torch.linspace(1, clock_path.shape[1] - 1, self.out_len, device=device).long()
-        lead_clock_scale = torch.sqrt(clock_path[:, lead_idx].clamp_min(1e-6)).view(batch_size, self.out_len, 1, 1, 1)
+        lead_clock_scale = torch.sqrt(clock_path[:, lead_idx].clamp_min(1e-6)).view(
+            batch_size, self.out_len, 1, 1, 1
+        )
 
         z_phys_lead = self.lead_proj(z_phys).unsqueeze(1) * tau * self.nwp_scale
         z_stoch_lead = self.lead_proj(eps_noise).unsqueeze(1) * lead_clock_scale
@@ -444,24 +482,26 @@ class DoubleConv(nn.Module):
         out_channels: int,
         kernel: int = 3,
         mid_channels: Optional[int] = None,
+        use_group_norm: bool = True,
     ) -> None:
         super().__init__()
         if not mid_channels:
             mid_channels = out_channels
+        norm_fn = _make_gn if use_group_norm else nn.BatchNorm2d
         self.double_conv = nn.Sequential(
-            nn.BatchNorm2d(in_channels),
+            norm_fn(in_channels),
             nn.ReLU(inplace=True),
             spectral_norm(
                 nn.Conv2d(in_channels, mid_channels, kernel_size=kernel, padding=kernel // 2)
             ),
-            nn.BatchNorm2d(mid_channels),
+            norm_fn(mid_channels),
             nn.ReLU(inplace=True),
             spectral_norm(
                 nn.Conv2d(mid_channels, out_channels, kernel_size=kernel, padding=kernel // 2)
             ),
         )
         self.single_conv = nn.Sequential(
-            nn.BatchNorm2d(in_channels),
+            norm_fn(in_channels),
             spectral_norm(
                 nn.Conv2d(in_channels, out_channels, kernel_size=kernel, padding=kernel // 2)
             ),
@@ -472,11 +512,17 @@ class DoubleConv(nn.Module):
 
 
 class Down(nn.Module):
-    def __init__(self, in_channels: int, out_channels: int, kernel: int = 3) -> None:
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        kernel: int = 3,
+        use_group_norm: bool = True,
+    ) -> None:
         super().__init__()
         self.maxpool_conv = nn.Sequential(
             nn.MaxPool2d(2),
-            DoubleConv(in_channels, out_channels, kernel),
+            DoubleConv(in_channels, out_channels, kernel, use_group_norm=use_group_norm),
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -490,18 +536,25 @@ class Up(nn.Module):
         out_channels: int,
         bilinear: bool = True,
         kernel: int = 3,
+        use_group_norm: bool = True,
     ) -> None:
         super().__init__()
         if bilinear:
             self.up = nn.Upsample(scale_factor=2, mode="bilinear", align_corners=True)
             self.conv = DoubleConv(
-                in_channels, out_channels, kernel=kernel, mid_channels=in_channels // 2
+                in_channels,
+                out_channels,
+                kernel=kernel,
+                mid_channels=in_channels // 2,
+                use_group_norm=use_group_norm,
             )
         else:
             self.up = nn.ConvTranspose2d(
                 in_channels, in_channels // 2, kernel_size=2, stride=2
             )
-            self.conv = DoubleConv(in_channels, out_channels, kernel)
+            self.conv = DoubleConv(
+                in_channels, out_channels, kernel, use_group_norm=use_group_norm
+            )
 
     def forward(self, x1: torch.Tensor, x2: torch.Tensor) -> torch.Tensor:
         x1 = self.up(x1)
@@ -530,29 +583,30 @@ class Evolution_Network(nn.Module):
         n_classes: int,
         base_c: int = 64,
         bilinear: bool = True,
+        use_group_norm: bool = True,
     ) -> None:
         super().__init__()
         self.n_channels = n_channels
         self.n_classes = n_classes
         self.bilinear = bilinear
-        self.inc = DoubleConv(n_channels, base_c)
-        self.down1 = Down(base_c * 1, base_c * 2)
-        self.down2 = Down(base_c * 2, base_c * 4)
-        self.down3 = Down(base_c * 4, base_c * 8)
+        self.inc = DoubleConv(n_channels, base_c, use_group_norm=use_group_norm)
+        self.down1 = Down(base_c * 1, base_c * 2, use_group_norm=use_group_norm)
+        self.down2 = Down(base_c * 2, base_c * 4, use_group_norm=use_group_norm)
+        self.down3 = Down(base_c * 4, base_c * 8, use_group_norm=use_group_norm)
         factor = 2 if bilinear else 1
-        self.down4 = Down(base_c * 8, base_c * 16 // factor)
+        self.down4 = Down(base_c * 8, base_c * 16 // factor, use_group_norm=use_group_norm)
 
-        self.up1 = Up(base_c * 16, base_c * 8 // factor, bilinear)
-        self.up2 = Up(base_c * 8, base_c * 4 // factor, bilinear)
-        self.up3 = Up(base_c * 4, base_c * 2 // factor, bilinear)
-        self.up4 = Up(base_c * 2, base_c * 1, bilinear)
+        self.up1 = Up(base_c * 16, base_c * 8 // factor, bilinear, use_group_norm=use_group_norm)
+        self.up2 = Up(base_c * 8, base_c * 4 // factor, bilinear, use_group_norm=use_group_norm)
+        self.up3 = Up(base_c * 4, base_c * 2 // factor, bilinear, use_group_norm=use_group_norm)
+        self.up4 = Up(base_c * 2, base_c * 1, bilinear, use_group_norm=use_group_norm)
         self.outc = OutConv(base_c * 1, n_classes)
         self.gamma = nn.Parameter(torch.zeros(1, n_classes, 1, 1), requires_grad=True)
 
-        self.up1_v = Up(base_c * 16, base_c * 8 // factor, bilinear)
-        self.up2_v = Up(base_c * 8, base_c * 4 // factor, bilinear)
-        self.up3_v = Up(base_c * 4, base_c * 2 // factor, bilinear)
-        self.up4_v = Up(base_c * 2, base_c * 1, bilinear)
+        self.up1_v = Up(base_c * 16, base_c * 8 // factor, bilinear, use_group_norm=use_group_norm)
+        self.up2_v = Up(base_c * 8, base_c * 4 // factor, bilinear, use_group_norm=use_group_norm)
+        self.up3_v = Up(base_c * 4, base_c * 2 // factor, bilinear, use_group_norm=use_group_norm)
+        self.up4_v = Up(base_c * 2, base_c * 1, bilinear, use_group_norm=use_group_norm)
         self.outc_v = OutConv(base_c * 1, n_classes * 2)
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -650,18 +704,25 @@ class GenBlock(nn.Module):
 
 
 class Generative_Encoder(nn.Module):
-    def __init__(self, n_channels: int, base_c: int = 64) -> None:
+    def __init__(
+        self,
+        n_channels: int,
+        base_c: int = 64,
+        use_group_norm: bool = True,
+        dropout_p: float = 0.15,
+    ) -> None:
         super().__init__()
-        self.inc = DoubleConv(n_channels, base_c, kernel=3)
-        self.down1 = Down(base_c * 1, base_c * 2, 3)
-        self.down2 = Down(base_c * 2, base_c * 4, 3)
-        self.down3 = Down(base_c * 4, base_c * 8, 3)
+        self.inc = DoubleConv(n_channels, base_c, kernel=3, use_group_norm=use_group_norm)
+        self.down1 = Down(base_c * 1, base_c * 2, 3, use_group_norm=use_group_norm)
+        self.down2 = Down(base_c * 2, base_c * 4, 3, use_group_norm=use_group_norm)
+        self.down3 = Down(base_c * 4, base_c * 8, 3, use_group_norm=use_group_norm)
+        self.drop = nn.Dropout2d(dropout_p) if dropout_p > 0.0 else nn.Identity()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.inc(x)
         x = self.down1(x)
         x = self.down2(x)
-        x = self.down3(x)
+        x = self.drop(self.down3(x))
         return x
 
 
@@ -682,13 +743,15 @@ class Generative_Decoder(nn.Module):
 
         self.conv_img = nn.Conv2d(nf, self.opt.gen_oc, 3, padding=1)
         self.up = nn.Upsample(scale_factor=2)
+        dropout_p = float(getattr(opt, "dropout_p", 0.15))
+        self.drop = nn.Dropout2d(dropout_p) if dropout_p > 0.0 else nn.Identity()
 
     def forward_features(self, x: torch.Tensor, evo: torch.Tensor) -> torch.Tensor:
         x = self.fc(x)
-        x = self.head_0(x, evo)
+        x = self.drop(self.head_0(x, evo))
         x = self.up(x)
         x = self.G_middle_0(x, evo)
-        x = self.G_middle_1(x, evo)
+        x = self.drop(self.G_middle_1(x, evo))
         x = self.up(x)
         x = self.up_0(x, evo)
         x = self.up(x)
@@ -779,10 +842,19 @@ class NowcastNetHTFMModel(BasePrecipitationModel):
         clock_type: Literal["alpha_stable", "student_t", "gaussian"] = "alpha_stable",
         clock_steps: int = 32,
         clock_alpha: float = 1.7,
+        scale_clip: Optional[float] = 5.0,
         logsig_order: Literal[1, 2, 3] = 2,
         clock_emb_dim: int = 128,
         lead_0_zero: bool = True,
-        eval_deterministic: bool = True,
+        nwp_drop_prob: float = 0.25,
+        eps_zero_prob: float = 0.25,
+        dropout_p: float = 0.15,
+        use_group_norm: bool = True,
+        evo_use_group_norm: bool = True,
+        detach_warp: bool = True,
+        eval_deterministic: bool = False,
+        eval_ensemble_k: int = 4,
+        eval_seed: int = 1234,
         evo_ckpt: Optional[str] = None,
         freeze_evo: bool = False,
         use_cascade_head: bool = False,
@@ -801,7 +873,16 @@ class NowcastNetHTFMModel(BasePrecipitationModel):
         self.evo_base_c = evo_base_c
         self.evo_scale = evo_scale
         self.warp_mode = warp_mode
-        self.eval_deterministic = eval_deterministic
+        self.scale_clip = scale_clip
+        self.nwp_drop_prob = float(nwp_drop_prob)
+        self.eps_zero_prob = float(eps_zero_prob)
+        self.dropout_p = float(dropout_p)
+        self.use_group_norm = bool(use_group_norm)
+        self.evo_use_group_norm = bool(evo_use_group_norm)
+        self.detach_warp = bool(detach_warp)
+        self.eval_deterministic = bool(eval_deterministic)
+        self.eval_ensemble_k = int(eval_ensemble_k)
+        self.eval_seed = int(eval_seed)
         self.evo_ckpt = evo_ckpt
         self.freeze_evo = bool(freeze_evo)
         self.use_cascade_head = bool(use_cascade_head)
@@ -826,9 +907,17 @@ class NowcastNetHTFMModel(BasePrecipitationModel):
             ic_feature=ngf * 8 + latent_channels,  # 10 * ngf, identical to NowcastNet
             evo_ic=out_len,
             gen_oc=out_len,
+            dropout_p=self.dropout_p,
         )
-        self.evo_net = Evolution_Network(in_len, out_len, base_c=evo_base_c)
-        self.gen_enc = Generative_Encoder(total_length, base_c=ngf)
+        self.evo_net = Evolution_Network(
+            in_len, out_len, base_c=evo_base_c, use_group_norm=self.evo_use_group_norm
+        )
+        self.gen_enc = Generative_Encoder(
+            total_length,
+            base_c=ngf,
+            use_group_norm=self.use_group_norm,
+            dropout_p=self.dropout_p,
+        )
         self.gen_dec = Generative_Decoder(opt)
 
         # Sole architectural replacement: NWP-HTFM heavy-tailed perturbation projector
@@ -840,6 +929,7 @@ class NowcastNetHTFMModel(BasePrecipitationModel):
             clock_type=clock_type,
             clock_steps=clock_steps,
             clock_alpha=clock_alpha,
+            scale_clip=scale_clip,
             logsig_order=logsig_order,
             clock_emb_dim=clock_emb_dim,
             in_nwp_c=in_nwp_c,
@@ -847,6 +937,8 @@ class NowcastNetHTFMModel(BasePrecipitationModel):
             evol_vars=DEFAULT_EVOL_VARS,
             lead_0_zero=lead_0_zero,
             keep_spatial_mean=self.keep_spatial_mean,
+            nwp_drop_prob=self.nwp_drop_prob,
+            eps_zero_prob=self.eps_zero_prob,
         )
 
         if self.use_z_lead:
@@ -1154,8 +1246,9 @@ class NowcastNetHTFMModel(BasePrecipitationModel):
         last_frame = input_pad[:, -1:, :, :]
         grid = make_grid(last_frame)
         for i in range(self.out_len):
+            prev_frame = last_frame.detach() if (self.detach_warp and i > 0) else last_frame
             last_frame = warp(
-                last_frame,
+                prev_frame,
                 motion_[:, i],
                 grid,
                 mode=self.warp_mode,
@@ -1184,6 +1277,105 @@ class NowcastNetHTFMModel(BasePrecipitationModel):
             "intensity": intensity_crop,
             "evo_log": evo_crop,
         }
+
+    def _run_evo_rollout(
+        self,
+        input_frames: torch.Tensor,
+        h_pad: int,
+        w_pad: int,
+        use_intensity: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """带步间 stop-gradient 的半拉格朗日演化（对齐 Nature 2023 Fig.1c / Eq.4）。"""
+        b = input_frames.shape[0]
+        intensity, motion = self.evo_net(input_frames)
+        motion_ = motion.reshape(b, self.out_len, 2, h_pad, w_pad)
+        intensity_ = intensity.reshape(b, self.out_len, 1, h_pad, w_pad)
+
+        advect_series = []
+        evo_series = []
+        evo_frame = input_frames[:, -1:, :, :]
+        grid = make_grid(evo_frame)
+        for i in range(self.out_len):
+            # 步间 detach：阻断 10 步 grid_sample 连续反传引起的光流梯度振荡与过拟合
+            prev_frame = evo_frame.detach() if (self.detach_warp and i > 0) else evo_frame
+            advect_t = warp(
+                prev_frame,
+                motion_[:, i],
+                grid,
+                mode=self.warp_mode,
+                padding_mode="border",
+            )
+            advect_series.append(advect_t)
+            evo_frame = advect_t + intensity_[:, i] if use_intensity else advect_t
+            evo_series.append(evo_frame)
+
+        advect_result = torch.cat(advect_series, dim=1)
+        evo_result = torch.cat(evo_series, dim=1)
+        if self.evo_scale != 1.0:
+            advect_result = advect_result / self.evo_scale
+            evo_result = evo_result / self.evo_scale
+        return advect_result, evo_result, motion_, intensity_
+
+    def _decode_single(
+        self,
+        evo_feature: torch.Tensor,
+        evo_result: torch.Tensor,
+        x_nwp_pad: torch.Tensor,
+        h: int,
+        w: int,
+        h_pad: int,
+        w_pad: int,
+        use_det: bool,
+    ) -> torch.Tensor:
+        b = evo_feature.shape[0]
+        pert = self.nwp_htfm_projector(
+            x_nwp_pad, batch_size=b, spatial_hw=(h_pad, w_pad), deterministic=use_det
+        )
+        self.last_pert = pert
+
+        feature = torch.cat([evo_feature, pert.z_latent], dim=1)
+        evo_cond = evo_result
+        if self.use_z_lead and self.z_lead_to_evo is not None:
+            zl = pert.z_lead.reshape(
+                b * self.out_len, -1, pert.z_lead.shape[-2], pert.z_lead.shape[-1]
+            )
+            zl_up = F.interpolate(
+                self.z_lead_to_evo(zl), size=(h_pad, w_pad), mode="bilinear", align_corners=False
+            ).reshape(b, self.out_len, h_pad, w_pad)
+            evo_cond = evo_result + zl_up
+
+        gen_result = self.gen_dec(feature, evo_cond)
+        if h_pad > h or w_pad > w:
+            gen_result = gen_result[:, :, :h, :w]
+        return floor_at_zero(torch.expm1(gen_result.unsqueeze(2).clamp(-10.0, 6.0)))
+
+    def _decode_train_or_eval(
+        self,
+        evo_feature: torch.Tensor,
+        evo_result: torch.Tensor,
+        x_nwp_pad: torch.Tensor,
+        h: int,
+        w: int,
+        h_pad: int,
+        w_pad: int,
+    ) -> torch.Tensor:
+        if self.training or self.eval_deterministic or self.eval_ensemble_k <= 1:
+            use_det = self.eval_deterministic and (not self.training)
+            return self._decode_single(
+                evo_feature, evo_result, x_nwp_pad, h, w, h_pad, w_pad, use_det=use_det
+            )
+
+        # 验证期固定种子 K 成员集合均值：与训练噪声分布完全对齐，且跨 epoch 完全可复现
+        devices = [evo_feature.device] if evo_feature.is_cuda else []
+        with torch.random.fork_rng(devices=devices):
+            torch.manual_seed(self.eval_seed)
+            preds = [
+                self._decode_single(
+                    evo_feature, evo_result, x_nwp_pad, h, w, h_pad, w_pad, use_det=False
+                )
+                for _ in range(self.eval_ensemble_k)
+            ]
+        return torch.stack(preds, dim=0).mean(dim=0)
 
     def forward(
         self,
@@ -1217,65 +1409,19 @@ class NowcastNetHTFMModel(BasePrecipitationModel):
         else:
             x_nwp_pad = x_nwp
 
-        # 1. Evolution Network + iterative semi-Lagrangian advection (unchanged)
+        # 1. Evolution Network + iterative semi-Lagrangian advection (with step-wise detach)
         with torch.set_grad_enabled(torch.is_grad_enabled() and not self.freeze_evo):
             x_flat = x_radar.reshape(b * t_in, c_r, h, w)
             input_frames = self.radar_proj(x_flat).reshape(b, t_in, h, w)
             if pad_h > 0 or pad_w > 0:
                 input_frames = F.pad(input_frames, (0, pad_w, 0, pad_h), mode="replicate")
-
-            intensity, motion = self.evo_net(input_frames)
-            motion_ = motion.reshape(b, self.out_len, 2, h_pad, w_pad)
-            intensity_ = intensity.reshape(b, self.out_len, 1, h_pad, w_pad)
-
-            series = []
-            last_frame = input_frames[:, -1:, :, :]
-            grid = make_grid(last_frame)
-            for i in range(self.out_len):
-                last_frame = warp(
-                    last_frame,
-                    motion_[:, i],
-                    grid,
-                    mode=self.warp_mode,
-                    padding_mode="border",
-                )
-                last_frame = last_frame + intensity_[:, i]
-                series.append(last_frame)
-            evo_result = torch.cat(series, dim=1)
-
-            if self.evo_scale != 1.0:
-                evo_result = evo_result / self.evo_scale
+            _, evo_result, _, _ = self._run_evo_rollout(input_frames, h_pad, w_pad, use_intensity=True)
 
         # 2. Generative Network with NWP-HTFM Perturbation replacing Noise_Projector
         evo_feature = self.gen_enc(torch.cat([input_frames, evo_result], dim=1))
-
-        use_det = self.eval_deterministic and (not self.training)
-        pert = self.nwp_htfm_projector(
-            x_nwp_pad,
-            batch_size=b,
-            spatial_hw=(h_pad, w_pad),
-            deterministic=use_det,
+        return self._decode_train_or_eval(
+            evo_feature, evo_result, x_nwp_pad, h, w, h_pad, w_pad
         )
-        self.last_pert = pert  # exposed for diagnostics / downstream inspection
-
-        feature = torch.cat([evo_feature, pert.z_latent], dim=1)
-        evo_cond = evo_result
-        if self.use_z_lead and self.z_lead_to_evo is not None:
-            zl = pert.z_lead.reshape(
-                b * self.out_len, -1, pert.z_lead.shape[-2], pert.z_lead.shape[-1]
-            )
-            zl_map = self.z_lead_to_evo(zl)
-            zl_up = F.interpolate(
-                zl_map, size=(h_pad, w_pad), mode="bilinear", align_corners=False
-            ).reshape(b, self.out_len, h_pad, w_pad)
-            evo_cond = evo_result + zl_up
-        gen_result = self.gen_dec(feature, evo_cond)
-
-        if pad_h > 0 or pad_w > 0:
-            gen_result = gen_result[:, :, :h, :w]
-
-        log_mm = gen_result.unsqueeze(2)
-        return floor_at_zero(torch.expm1(log_mm.clamp(-10.0, 6.0)))
 
     def forward_with_aux(
         self,
@@ -1311,66 +1457,16 @@ class NowcastNetHTFMModel(BasePrecipitationModel):
             input_frames = self.radar_proj(x_flat).reshape(b, t_in, h, w)
             if pad_h > 0 or pad_w > 0:
                 input_frames = F.pad(input_frames, (0, pad_w, 0, pad_h), mode="replicate")
-
-            intensity, motion = self.evo_net(input_frames)
-            motion_ = motion.reshape(b, self.out_len, 2, h_pad, w_pad)
-            intensity_ = intensity.reshape(b, self.out_len, 1, h_pad, w_pad)
-
-            advect_series = []
-            evo_series = []
-            advect_frame = input_frames[:, -1:, :, :]
-            evo_frame = input_frames[:, -1:, :, :]
-            grid = make_grid(evo_frame)
-            for i in range(self.out_len):
-                advect_frame = warp(
-                    advect_frame,
-                    motion_[:, i],
-                    grid,
-                    mode=self.warp_mode,
-                    padding_mode="border",
-                )
-                advect_series.append(advect_frame)
-                evo_frame = warp(
-                    evo_frame,
-                    motion_[:, i],
-                    grid,
-                    mode=self.warp_mode,
-                    padding_mode="border",
-                )
-                evo_frame = evo_frame + intensity_[:, i]
-                evo_series.append(evo_frame)
-            advect_result = torch.cat(advect_series, dim=1)
-            evo_result = torch.cat(evo_series, dim=1)
-
-            if self.evo_scale != 1.0:
-                advect_result = advect_result / self.evo_scale
-                evo_result = evo_result / self.evo_scale
+            advect_result, evo_result, motion_, _ = self._run_evo_rollout(
+                input_frames, h_pad, w_pad, use_intensity=True
+            )
 
         evo_feature = self.gen_enc(torch.cat([input_frames, evo_result], dim=1))
-        use_det = self.eval_deterministic and (not self.training)
-        pert = self.nwp_htfm_projector(
-            x_nwp_pad,
-            batch_size=b,
-            spatial_hw=(h_pad, w_pad),
-            deterministic=use_det,
+        pred_mm = self._decode_train_or_eval(
+            evo_feature, evo_result, x_nwp_pad, h, w, h_pad, w_pad
         )
-        self.last_pert = pert
-
-        feature = torch.cat([evo_feature, pert.z_latent], dim=1)
-        evo_cond = evo_result
-        if self.use_z_lead and self.z_lead_to_evo is not None:
-            zl = pert.z_lead.reshape(
-                b * self.out_len, -1, pert.z_lead.shape[-2], pert.z_lead.shape[-1]
-            )
-            zl_map = self.z_lead_to_evo(zl)
-            zl_up = F.interpolate(
-                zl_map, size=(h_pad, w_pad), mode="bilinear", align_corners=False
-            ).reshape(b, self.out_len, h_pad, w_pad)
-            evo_cond = evo_result + zl_up
-        gen_result = self.gen_dec(feature, evo_cond)
 
         if pad_h > 0 or pad_w > 0:
-            gen_result = gen_result[:, :, :h, :w]
             advect_crop = advect_result[:, :, :h, :w]
             evo_crop = evo_result[:, :, :h, :w]
             motion_crop = motion_[:, :, :, :h, :w]
@@ -1379,7 +1475,6 @@ class NowcastNetHTFMModel(BasePrecipitationModel):
             evo_crop = evo_result
             motion_crop = motion_
 
-        pred_mm = floor_at_zero(torch.expm1(gen_result.unsqueeze(2).clamp(-10.0, 6.0)))
         advect_mm = floor_at_zero(torch.expm1(advect_crop.unsqueeze(2).clamp(-10.0, 6.0)))
         evo_mm = floor_at_zero(torch.expm1(evo_crop.unsqueeze(2).clamp(-10.0, 6.0)))
         return {
